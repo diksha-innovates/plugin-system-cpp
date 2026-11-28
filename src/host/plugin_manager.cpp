@@ -58,8 +58,15 @@ LoadedPlugin::LoadedPlugin(DynamicLibrary library, const plugin_metadata *metada
     : library_(std::move(library)),
       metadata_(metadata),
       instance_(instance),
-      name_(metadata->name),
-      version_(metadata->version),
+      // metadata->name/version are fixed-size buffers from across the
+      // ABI boundary with no guarantee a hostile/buggy plugin NUL-
+      // terminates them within their bounds; constructing std::string
+      // directly from the char* (as if NUL-terminated) would risk
+      // reading past the array on a non-conforming plugin. strnlen
+      // bounds the scan to the declared buffer size, matching the safe
+      // copy already done for result.plugin_name in PluginManager::load().
+      name_(metadata->name, strnlen(metadata->name, PLUGIN_NAME_MAX_LEN)),
+      version_(metadata->version, strnlen(metadata->version, PLUGIN_VERSION_MAX_LEN)),
       state_(PluginLifecycleState::Initialized) {}
 
 plugin_status LoadedPlugin::execute(const char *input, char *output_buffer, std::size_t output_buffer_size,
