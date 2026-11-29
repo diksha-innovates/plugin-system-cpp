@@ -14,6 +14,25 @@
 #include <dlfcn.h>
 #endif
 
+// Portable "is this TU built with AddressSanitizer" check.
+//
+// `__SANITIZE_ADDRESS__` is the GCC-style macro and is NOT defined by
+// Clang/Apple Clang when building with `-fsanitize=address` -- checking
+// only that macro silently never triggers on the clang/AppleClang
+// toolchains this project actually builds with (which is exactly what
+// happened here: the ASan-only `unload()` branch below was dead code on
+// every clang-based CI run because its `#if` never evaluated true).
+// `__has_feature(address_sanitizer)` is Clang's own, correct way to ask
+// this; GCC doesn't define `__has_feature` at all, so both macros are
+// combined here to cover both compiler families.
+#if defined(__SANITIZE_ADDRESS__)
+#define PLUGIN_SYSTEM_CPP_ASAN_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PLUGIN_SYSTEM_CPP_ASAN_BUILD 1
+#endif
+#endif
+
 namespace plugin_host {
 
 DynamicLibrary::~DynamicLibrary() { unload(); }
@@ -101,7 +120,7 @@ void DynamicLibrary::unload() {
     if (handle_ == nullptr) {
         return;
     }
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(PLUGIN_SYSTEM_CPP_ASAN_BUILD)
     // Deliberately do NOT dlclose() here under AddressSanitizer.
     //
     // This host repeatedly dlopen()s and dlclose()s plugin shared
