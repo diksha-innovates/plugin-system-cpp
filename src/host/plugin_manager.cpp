@@ -4,7 +4,6 @@
 #include <cstring>
 #include <filesystem>
 #include <utility>
-#include <vector>
 
 namespace plugin_host {
 
@@ -44,15 +43,33 @@ std::string make_metadata_mismatch_message(const char *what, std::uint32_t expec
 // caught here, specifically on the `version` field (the one field in
 // plugin_metadata with nothing but vtable function pointers after it).
 //
-// The fix: always copy the *entire* fixed-size field into a local buffer
-// of exactly its own declared capacity first (always fully in-bounds, no
-// matter how the underlying implementation chooses to chunk the copy),
-// NUL-terminate defensively, and only then construct the std::string from
-// that local, non-adjacent copy.
+// An intermediate attempt here instead first copied the *entire* declared
+// capacity (e.g. all 64 bytes of `name`) into a local std::vector<char>
+// before taking strnlen() of that copy. That did not help either, and
+// CI's ASan run showed why: this toolchain's instrumentation does not
+// treat the full declared array as valid for reads near its tail
+// (observed consistently at the same fixed offset partway through
+// `name`, regardless of which plugin/global it was) -- deliberately
+// reading the full capacity up front reintroduces the exact same class of
+// failure, just earlier.
+//
+// Both failure modes share one cause: reading *more* of the fixed buffer
+// than the logical, NUL-terminated string actually occupies. The fix is
+// to never do that: find the length with strnlen() (bounded defensively
+// to `capacity`, but strnlen itself stops at the first NUL it finds, so
+// for the short names/versions used here it never comes close to the end
+// of the array) and then copy out *exactly* that many bytes, one at a
+// time, so nothing ever reads past the real string content -- no wide,
+// vectorized, or whole-capacity range-copy that could round up or
+// deliberately walk past `len`.
 std::string safe_string_from_fixed_buffer(const char *buffer, std::size_t capacity) {
-    std::vector<char> local(buffer, buffer + capacity);
-    std::size_t len = strnlen(local.data(), capacity);
-    return std::string(local.data(), len);
+    std::size_t len = strnlen(buffer, capacity);
+    std::string result;
+    result.reserve(len);
+    for (std::size_t i = 0; i < len; ++i) {
+        result.push_back(buffer[i]);
+    }
+    return result;
 }
 
 }  // namespace
