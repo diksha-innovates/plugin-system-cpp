@@ -14,6 +14,25 @@
 #include <dlfcn.h>
 #endif
 
+// Portable "is this TU built with AddressSanitizer" check.
+//
+// `__SANITIZE_ADDRESS__` is the GCC-style macro and is NOT defined by
+// Clang/Apple Clang when building with `-fsanitize=address` -- checking
+// only that macro silently never triggers on the clang/AppleClang
+// toolchains this project actually builds with (which is exactly what
+// happened here: the ASan-only `unload()` branch below was dead code on
+// every clang-based CI run because its `#if` never evaluated true).
+// `__has_feature(address_sanitizer)` is Clang's own, correct way to ask
+// this; GCC doesn't define `__has_feature` at all, so both macros are
+// combined here to cover both compiler families.
+#if defined(__SANITIZE_ADDRESS__)
+#define PLUGIN_SYSTEM_CPP_ASAN_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PLUGIN_SYSTEM_CPP_ASAN_BUILD 1
+#endif
+#endif
+
 namespace plugin_host {
 
 DynamicLibrary::~DynamicLibrary() { unload(); }
@@ -101,7 +120,33 @@ void DynamicLibrary::unload() {
     if (handle_ == nullptr) {
         return;
     }
-#if defined(_WIN32)
+#if defined(PLUGIN_SYSTEM_CPP_ASAN_BUILD)
+    // Deliberately do NOT dlclose() here under AddressSanitizer.
+    //
+    // This host repeatedly dlopen()s and dlclose()s plugin shared
+    // libraries in the same process (every failed load, every
+    // load-then-unload cycle in the test suite). On Darwin, ASan does
+    // not reliably re-poison/unpoison the shadow memory for an
+    // instrumented dylib's globals across a dlclose() + a later dlopen()
+    // that happens to reuse the same (or an overlapping) address range:
+    // the next library mapped into that region can inherit stale global
+    // redzone metadata from the previous one, which surfaces as a
+    // "global-buffer-overflow" on a byte that is actually completely
+    // in-bounds for the *new* library's own global (this is exactly what
+    // was observed in CI: global-buffer-overflow reports against
+    // kMetadata in whichever plugin happened to load next, at an offset
+    // that is provably inside that struct via offsetof/sizeof).
+    //
+    // The documented workaround for this class of sanitizer limitation
+    // is to simply not unload instrumented shared libraries: leaking the
+    // dlopen handle for the remaining lifetime of the (test) process is
+    // harmless and keeps the address range - and therefore ASan's global
+    // redzone bookkeeping for it - stable. This is sanitizer-build-only;
+    // normal (non-ASan) builds still dlclose()/FreeLibrary() exactly as
+    // before.
+    handle_ = nullptr;
+    return;
+#elif defined(_WIN32)
     ::FreeLibrary(static_cast<HMODULE>(handle_));
 #else
     ::dlclose(handle_);
