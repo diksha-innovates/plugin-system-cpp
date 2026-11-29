@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <utility>
+#include <vector>
 
 namespace plugin_host {
 
@@ -20,6 +21,38 @@ constexpr const char *kPluginExtension = ".so";
 std::string make_metadata_mismatch_message(const char *what, std::uint32_t expected, std::uint32_t actual) {
     return std::string(what) + ": host expects " + std::to_string(expected) + ", plugin reports " +
            std::to_string(actual);
+}
+
+// Safely materialize a std::string from one of the fixed-size char arrays
+// embedded in plugin_metadata (name/version), which cross the C ABI
+// boundary with no guarantee a hostile/buggy plugin NUL-terminates them
+// within their declared bounds.
+//
+// This used to be done directly as
+//   std::string(buffer, strnlen(buffer, capacity))
+// i.e. constructing straight from the pointer *into the ABI struct*. That is
+// unsafe in a subtler way than it looks: libc++'s basic_string(const char*,
+// size_t) constructor does not necessarily issue a read of exactly `len`
+// bytes -- for the short-string path it can perform an aligned/vectorized
+// memcpy that reads in fixed-size chunks and only *uses* the first `len`
+// bytes of the result. When `buffer` is itself embedded flush against
+// another field inside a single ABI struct (e.g. `version` sits
+// immediately before `vtable`, at the very end of a padded
+// -fsanitize=address-instrumented global), that over-aligned read can run
+// past the end of the struct's global redzone even though every byte it
+// *uses* is in bounds -- which is exactly the global-buffer-overflow ASan
+// caught here, specifically on the `version` field (the one field in
+// plugin_metadata with nothing but vtable function pointers after it).
+//
+// The fix: always copy the *entire* fixed-size field into a local buffer
+// of exactly its own declared capacity first (always fully in-bounds, no
+// matter how the underlying implementation chooses to chunk the copy),
+// NUL-terminate defensively, and only then construct the std::string from
+// that local, non-adjacent copy.
+std::string safe_string_from_fixed_buffer(const char *buffer, std::size_t capacity) {
+    std::vector<char> local(buffer, buffer + capacity);
+    std::size_t len = strnlen(local.data(), capacity);
+    return std::string(local.data(), len);
 }
 
 }  // namespace
@@ -58,15 +91,11 @@ LoadedPlugin::LoadedPlugin(DynamicLibrary library, const plugin_metadata *metada
     : library_(std::move(library)),
       metadata_(metadata),
       instance_(instance),
-      // metadata->name/version are fixed-size buffers from across the
-      // ABI boundary with no guarantee a hostile/buggy plugin NUL-
-      // terminates them within their bounds; constructing std::string
-      // directly from the char* (as if NUL-terminated) would risk
-      // reading past the array on a non-conforming plugin. strnlen
-      // bounds the scan to the declared buffer size, matching the safe
-      // copy already done for result.plugin_name in PluginManager::load().
-      name_(metadata->name, strnlen(metadata->name, PLUGIN_NAME_MAX_LEN)),
-      version_(metadata->version, strnlen(metadata->version, PLUGIN_VERSION_MAX_LEN)),
+      // See safe_string_from_fixed_buffer() above for why this goes through
+      // a local copy instead of constructing std::string directly from a
+      // pointer into the ABI struct.
+      name_(safe_string_from_fixed_buffer(metadata->name, PLUGIN_NAME_MAX_LEN)),
+      version_(safe_string_from_fixed_buffer(metadata->version, PLUGIN_VERSION_MAX_LEN)),
       state_(PluginLifecycleState::Initialized) {}
 
 plugin_status LoadedPlugin::execute(const char *input, char *output_buffer, std::size_t output_buffer_size,
@@ -157,7 +186,7 @@ LoadResult PluginManager::load(const std::string &path) {
 
     // From this point on the struct layout is trusted: name/version are
     // NUL-terminated fixed-size buffers we can safely copy out of.
-    result.plugin_name.assign(metadata->name, strnlen(metadata->name, PLUGIN_NAME_MAX_LEN));
+    result.plugin_name = safe_string_from_fixed_buffer(metadata->name, PLUGIN_NAME_MAX_LEN);
 
     if (metadata->vtable.init == nullptr || metadata->vtable.shutdown == nullptr) {
         result.error = LoadError::MissingVtableFunction;
